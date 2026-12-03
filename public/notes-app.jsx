@@ -173,6 +173,7 @@ function App({ initialNotes }) {
   const [shown, setShown] = useState(false);
   const saveTimer = useRef(null);
   const savedFlashTimer = useRef(null);
+  const editSeq = useRef(0); // bumped on every edit; a write reports "saved" only if no edit followed it
   const latestNotes = useRef(notes);
   const latestDraft = useRef(draft);
   const latestSaveState = useRef(saveState);
@@ -237,8 +238,9 @@ function App({ initialNotes }) {
       const saved = next.find((n) => n.id === nextDraft.id) || nextDraft;
       // A newer edit may be pending by the time this write lands; only the
       // write for the latest draft may report "saved".
+      const seq = editSeq.current;
       persistNotes(next).then(() => {
-        if (latestSaveState.current !== 'pending') flashSaved();
+        if (editSeq.current === seq) flashSaved();
       }, saveFailed);
       latestNotes.current = next;
       latestDraft.current = saved;
@@ -250,7 +252,7 @@ function App({ initialNotes }) {
   const scheduleSave = useCallback((nextDraft) => {
     setDraft(nextDraft);
     setDeleteConfirm(false);
-    latestSaveState.current = 'pending';
+    editSeq.current += 1;
     setSaveState('pending');
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => commitDraft(nextDraft), 800);
