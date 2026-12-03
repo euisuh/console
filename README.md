@@ -163,6 +163,7 @@ docker-compose.yml
 - Changing the password in `NOTES_CREDENTIAL` makes existing encrypted notes unreadable (the app shows a "could not be decrypted" screen and leaves the data untouched). There is no re-encryption or export flow.
 - Clearing site data deletes the salt and the notes together. There is no backup or sync.
 - Saves are encrypted asynchronously. An edit made in the last ~800 ms before the tab is closed is flushed on `visibilitychange`/`pagehide` on a best-effort basis and can be lost if the browser tears the page down first.
+- If existing plaintext notes cannot be encrypted on first load (e.g. storage full), editing is disabled and the plaintext is kept until a reload succeeds.
 - Corrupt-payload backups from before this change (`ej_notes_corrupt_*`) are plaintext and are not migrated.
 - Sessions are stateless: logout clears the cookie in that browser, but a copied cookie stays valid until it expires (12 h) or `NOTES_SESSION_SECRET` changes.
 

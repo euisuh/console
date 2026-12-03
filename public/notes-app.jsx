@@ -235,7 +235,11 @@ function App({ initialNotes }) {
     setNotes((prev) => {
       const next = mergeDraft(prev, nextDraft);
       const saved = next.find((n) => n.id === nextDraft.id) || nextDraft;
-      persistNotes(next).then(flashSaved, saveFailed);
+      // A newer edit may be pending by the time this write lands; only the
+      // write for the latest draft may report "saved".
+      persistNotes(next).then(() => {
+        if (latestSaveState.current !== 'pending') flashSaved();
+      }, saveFailed);
       latestNotes.current = next;
       latestDraft.current = saved;
       setDraft(saved);
@@ -246,6 +250,7 @@ function App({ initialNotes }) {
   const scheduleSave = useCallback((nextDraft) => {
     setDraft(nextDraft);
     setDeleteConfirm(false);
+    latestSaveState.current = 'pending';
     setSaveState('pending');
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => commitDraft(nextDraft), 800);
@@ -440,12 +445,12 @@ function App({ initialNotes }) {
   );
 }
 
-function Locked({ message }) {
+function Locked({ title = 'could not be decrypted', message }) {
   return (
     <main className="wrap reveal in">
       <section className="hero">
         <div className="kicker">locked</div>
-        <h1><span className="accent">Notes</span> could not be decrypted.</h1>
+        <h1><span className="accent">Notes</span> {title}.</h1>
         <p className="lede">{message} Stored notes were left untouched.</p>
         <button className="mini-btn" onClick={signOut}>sign out</button>
       </section>
@@ -476,14 +481,20 @@ async function boot() {
   } else {
     // One-time migration of plaintext notes. Remove the plaintext only after
     // the ciphertext is written and round-trips.
+    // Editing stays blocked until migration succeeds, so plaintext is never
+    // left behind next to ciphertext.
     notes = loadLegacyNotes();
     if (localStorage.getItem(STORE_KEY) !== null) {
       try {
         await persistNotes(notes);
         const check = await decryptNotes(localStorage.getItem(ENC_STORE_KEY));
-        if (check.length === notes.length) localStorage.removeItem(STORE_KEY);
+        if (check.length !== notes.length) throw new Error('round-trip mismatch');
+        localStorage.removeItem(STORE_KEY);
       } catch (e) {
         console.error('notes: migration failed; plaintext kept', e);
+        try { localStorage.removeItem(ENC_STORE_KEY); } catch (_e) {}
+        root.render(<Locked title="could not be encrypted" message="Existing plaintext notes could not be encrypted (storage full or unavailable). Editing is disabled; reload to retry." />);
+        return;
       }
     }
   }
