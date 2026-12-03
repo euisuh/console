@@ -11,6 +11,31 @@ function safeNextPath(fallback) {
   return fallback;
 }
 
+/* ───────── notes encryption key ─────────
+   PBKDF2-SHA256 (600k iterations) over the passphrase with a per-browser
+   random salt → AES-GCM-256 key. The raw key is kept in sessionStorage for
+   this tab only; notes-app.jsx imports it as non-extractable. */
+const NOTES_SALT_KEY = 'ej_notes_salt';
+const NOTES_SESSION_KEY = 'ej_notes_key';
+const PBKDF2_ITERATIONS = 600000;
+
+const toB64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+async function deriveNotesKey(passphrase) {
+  let saltB64 = localStorage.getItem(NOTES_SALT_KEY);
+  if (!saltB64) {
+    saltB64 = toB64(crypto.getRandomValues(new Uint8Array(16)));
+    localStorage.setItem(NOTES_SALT_KEY, saltB64);
+  }
+  const base = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: fromB64(saltB64), iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+  sessionStorage.setItem(NOTES_SESSION_KEY, toB64(await crypto.subtle.exportKey('raw', key)));
+}
+
 /* ───────── service registry ───────── */
 const SERVICES = {
   notes: {
@@ -29,16 +54,24 @@ const SERVICES = {
       if (!auth) return;
       let res;
       try {
-        res = await fetch('/keyring/api/auth', {
+        res = await fetch('/notes/api/auth', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id, password: pw }),
         });
       } catch (e) {
         return 'Could not reach auth server. Try again.';
       }
+      if (res.status === 429) return 'Too many attempts. Wait a minute and try again.';
       if (!res.ok) return 'Incorrect credentials.';
-      try { sessionStorage.setItem('notes_authed', '1'); } catch (e) {}
+      // The server has set the HttpOnly session cookie. Now derive the
+      // note-encryption key from the same passphrase; it stays in this tab.
+      try {
+        await deriveNotesKey(pw);
+      } catch (e) {
+        return 'Signed in, but this browser could not derive the encryption key.';
+      }
       location.href = '/notes';
     },
   },
