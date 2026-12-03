@@ -93,12 +93,14 @@ function loadLegacyNotes() {
 }
 
 // Writes are queued so an older snapshot can never land after a newer one.
+// The returned promise rejects if this write fails (e.g. storage quota);
+// a failure does not block later writes.
 let writeQueue = Promise.resolve();
 function persistNotes(notes) {
   writeQueue = writeQueue
+    .catch(() => {})
     .then(() => encryptNotes(notes))
-    .then((blob) => localStorage.setItem(ENC_STORE_KEY, blob))
-    .catch((e) => console.error('notes: save failed', e));
+    .then((blob) => localStorage.setItem(ENC_STORE_KEY, blob));
   return writeQueue;
 }
 
@@ -223,17 +225,22 @@ function App({ initialNotes }) {
     savedFlashTimer.current = setTimeout(() => setSaveState('idle'), 1300);
   };
 
+  const saveFailed = (e) => {
+    console.error('notes: save failed', e);
+    clearTimeout(savedFlashTimer.current);
+    setSaveState('error');
+  };
+
   const commitDraft = useCallback((nextDraft) => {
     setNotes((prev) => {
       const next = mergeDraft(prev, nextDraft);
       const saved = next.find((n) => n.id === nextDraft.id) || nextDraft;
-      persistNotes(next);
+      persistNotes(next).then(flashSaved, saveFailed);
       latestNotes.current = next;
       latestDraft.current = saved;
       setDraft(saved);
       return next;
     });
-    flashSaved();
   }, []);
 
   const scheduleSave = useCallback((nextDraft) => {
@@ -250,7 +257,7 @@ function App({ initialNotes }) {
       const next = mergeDraft(latestNotes.current, latestDraft.current);
       // ponytail: encryption is async, so this is best-effort if the tab is
       // torn down before it resolves. visibilitychange fires earliest.
-      persistNotes(next);
+      persistNotes(next).catch((e) => console.error('notes: save failed', e));
       latestNotes.current = next;
       latestSaveState.current = 'saved';
     };
@@ -282,7 +289,7 @@ function App({ initialNotes }) {
     };
     setNotes((prev) => {
       const next = [note, ...prev];
-      persistNotes(next);
+      persistNotes(next).catch(saveFailed);
       return next;
     });
     setSelectedId(note.id);
@@ -318,7 +325,7 @@ function App({ initialNotes }) {
     clearTimeout(saveTimer.current);
     setNotes((prev) => {
       const next = prev.filter((n) => n.id !== draft.id);
-      persistNotes(next);
+      persistNotes(next).catch(saveFailed);
       const fallback = [...next].sort((a, b) => {
         if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
         return new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0);
@@ -421,7 +428,7 @@ function App({ initialNotes }) {
                 </button>
                 <span className="foot-spacer"></span>
                 <span>{wordCount(draft.body)} words</span>
-                <span className={'save-state ' + saveState}>{saveState === 'pending' ? 'saving...' : saveState === 'saved' ? 'saved' : savedTime(draft.updatedAt)}</span>
+                <span className={'save-state ' + saveState}>{saveState === 'pending' ? 'saving...' : saveState === 'saved' ? 'saved' : saveState === 'error' ? 'save failed' : savedTime(draft.updatedAt)}</span>
               </footer>
             </article>
           ) : (
