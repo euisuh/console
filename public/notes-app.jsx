@@ -1,16 +1,52 @@
 // notes-app.jsx — private local scratchpad
 const { useCallback, useEffect, useMemo, useRef, useState } = React;
 
-const STORE_KEY = 'ej_notes';
-const AUTH_KEY = 'notes_authed';
+// Access control is enforced by nginx (auth_request against the backend
+// session cookie). This script is only served to authenticated sessions.
+const STORE_KEY = 'ej_notes';          // legacy plaintext store, migrated then removed
+const ENC_STORE_KEY = 'ej_notes_enc';  // {v, iv, ct} AES-GCM ciphertext of the notes array
+const SESSION_KEY = 'ej_notes_key';    // raw AES key from credential-app.jsx (sessionStorage)
 const THEME_KEY = 'ej_theme';
-
-function hasNotesAccess() {
-  try { return sessionStorage.getItem(AUTH_KEY) === '1'; } catch (e) { return false; }
-}
 
 function redirectToCredential() {
   location.replace('/credential?service=notes');
+}
+
+async function signOut() {
+  try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {}
+  try { await fetch('/notes/api/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
+  redirectToCredential();
+}
+
+/* ───────── encryption at rest ───────── */
+function toB64(buf) {
+  const b = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+let notesKey = null;
+
+async function loadKey() {
+  const raw = sessionStorage.getItem(SESSION_KEY);
+  if (!raw) return null;
+  return crypto.subtle.importKey('raw', fromB64(raw), 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+async function encryptNotes(notes) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, notesKey,
+    new TextEncoder().encode(JSON.stringify(notes)));
+  return JSON.stringify({ v: 1, iv: toB64(iv), ct: toB64(ct) });
+}
+
+async function decryptNotes(blob) {
+  const { iv, ct } = JSON.parse(blob);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(iv) }, notesKey, fromB64(ct));
+  const parsed = JSON.parse(new TextDecoder().decode(pt));
+  return Array.isArray(parsed) ? parsed.filter((n) => n && n.id) : [];
 }
 
 function Ico({ d, size = 16, sw = 1.7, className }) {
@@ -37,7 +73,8 @@ function uuidv4() {
   });
 }
 
-function loadNotes() {
+// Reads the pre-encryption plaintext store (only used once, for migration).
+function loadLegacyNotes() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
@@ -55,8 +92,16 @@ function loadNotes() {
   }
 }
 
+// Writes are queued so an older snapshot can never land after a newer one.
+// The returned promise rejects if this write fails (e.g. storage quota);
+// a failure does not block later writes.
+let writeQueue = Promise.resolve();
 function persistNotes(notes) {
-  localStorage.setItem(STORE_KEY, JSON.stringify(notes));
+  writeQueue = writeQueue
+    .catch(() => {})
+    .then(() => encryptNotes(notes))
+    .then((blob) => localStorage.setItem(ENC_STORE_KEY, blob));
+  return writeQueue;
 }
 
 function mergeDraft(notes, draft) {
@@ -110,7 +155,7 @@ function useClock() {
   return t;
 }
 
-function App() {
+function App({ initialNotes }) {
   const [theme, setTheme] = useState(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY);
@@ -119,8 +164,8 @@ function App() {
       return 'dark';
     }
   });
-  const [notes, setNotes] = useState(loadNotes);
-  const [selectedId, setSelectedId] = useState(() => loadNotes()[0]?.id || null);
+  const [notes, setNotes] = useState(initialNotes);
+  const [selectedId, setSelectedId] = useState(() => initialNotes[0]?.id || null);
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState(null);
   const [saveState, setSaveState] = useState('idle');
@@ -128,6 +173,7 @@ function App() {
   const [shown, setShown] = useState(false);
   const saveTimer = useRef(null);
   const savedFlashTimer = useRef(null);
+  const editSeq = useRef(0); // bumped on every edit; a write reports "saved" only if no edit followed it
   const latestNotes = useRef(notes);
   const latestDraft = useRef(draft);
   const latestSaveState = useRef(saveState);
@@ -180,22 +226,33 @@ function App() {
     savedFlashTimer.current = setTimeout(() => setSaveState('idle'), 1300);
   };
 
+  const saveFailed = (e) => {
+    console.error('notes: save failed', e);
+    clearTimeout(savedFlashTimer.current);
+    setSaveState('error');
+  };
+
   const commitDraft = useCallback((nextDraft) => {
     setNotes((prev) => {
       const next = mergeDraft(prev, nextDraft);
       const saved = next.find((n) => n.id === nextDraft.id) || nextDraft;
-      persistNotes(next);
+      // A newer edit may be pending by the time this write lands; only the
+      // write for the latest draft may report "saved".
+      const seq = editSeq.current;
+      persistNotes(next).then(() => {
+        if (editSeq.current === seq) flashSaved();
+      }, saveFailed);
       latestNotes.current = next;
       latestDraft.current = saved;
       setDraft(saved);
       return next;
     });
-    flashSaved();
   }, []);
 
   const scheduleSave = useCallback((nextDraft) => {
     setDraft(nextDraft);
     setDeleteConfirm(false);
+    editSeq.current += 1;
     setSaveState('pending');
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => commitDraft(nextDraft), 800);
@@ -205,14 +262,19 @@ function App() {
     const flushPending = () => {
       if (latestSaveState.current !== 'pending' || !latestDraft.current) return;
       const next = mergeDraft(latestNotes.current, latestDraft.current);
-      try { persistNotes(next); } catch (e) {}
+      // ponytail: encryption is async, so this is best-effort if the tab is
+      // torn down before it resolves. visibilitychange fires earliest.
+      persistNotes(next).catch((e) => console.error('notes: save failed', e));
       latestNotes.current = next;
       latestSaveState.current = 'saved';
     };
+    const onHidden = () => { if (document.visibilityState === 'hidden') flushPending(); };
+    document.addEventListener('visibilitychange', onHidden);
     window.addEventListener('pagehide', flushPending);
     window.addEventListener('beforeunload', flushPending);
     return () => {
       flushPending();
+      document.removeEventListener('visibilitychange', onHidden);
       window.removeEventListener('pagehide', flushPending);
       window.removeEventListener('beforeunload', flushPending);
       clearTimeout(saveTimer.current);
@@ -234,7 +296,7 @@ function App() {
     };
     setNotes((prev) => {
       const next = [note, ...prev];
-      persistNotes(next);
+      persistNotes(next).catch(saveFailed);
       return next;
     });
     setSelectedId(note.id);
@@ -270,7 +332,7 @@ function App() {
     clearTimeout(saveTimer.current);
     setNotes((prev) => {
       const next = prev.filter((n) => n.id !== draft.id);
-      persistNotes(next);
+      persistNotes(next).catch(saveFailed);
       const fallback = [...next].sort((a, b) => {
         if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
         return new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0);
@@ -301,6 +363,7 @@ function App() {
             <a href="/#contact">contact</a>
             <a href="/console">console</a>
           </nav>
+          <button className="mini-btn" onClick={signOut} title="Sign out and forget the key in this tab">lock</button>
           <button className="theme-toggle" onClick={toggleTheme}
             title={theme === 'dark' ? 'Light mode' : 'Dark mode'}
             aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
@@ -314,7 +377,7 @@ function App() {
         <section className="hero">
           <div className="kicker">private workspace</div>
           <h1><span className="accent">Notes</span>.<br/><span className="ser">capture, search, pin</span>.</h1>
-          <p className="lede"><b>Local scratchpad</b> for quick markdown-ish notes stored on this browser.</p>
+          <p className="lede"><b>Local scratchpad</b> for quick markdown-ish notes, encrypted and stored on this browser.</p>
         </section>
 
         <input
@@ -372,7 +435,7 @@ function App() {
                 </button>
                 <span className="foot-spacer"></span>
                 <span>{wordCount(draft.body)} words</span>
-                <span className={'save-state ' + saveState}>{saveState === 'pending' ? 'saving...' : saveState === 'saved' ? 'saved' : savedTime(draft.updatedAt)}</span>
+                <span className={'save-state ' + saveState}>{saveState === 'pending' ? 'saving...' : saveState === 'saved' ? 'saved' : saveState === 'error' ? 'save failed' : savedTime(draft.updatedAt)}</span>
               </footer>
             </article>
           ) : (
@@ -384,8 +447,60 @@ function App() {
   );
 }
 
-if (hasNotesAccess()) {
-  ReactDOM.createRoot(document.getElementById('root')).render(<App />);
-} else {
-  redirectToCredential();
+function Locked({ title = 'could not be decrypted', message }) {
+  return (
+    <main className="wrap reveal in">
+      <section className="hero">
+        <div className="kicker">locked</div>
+        <h1><span className="accent">Notes</span> {title}.</h1>
+        <p className="lede">{message} Stored notes were left untouched.</p>
+        <button className="mini-btn" onClick={signOut}>sign out</button>
+      </section>
+    </main>
+  );
 }
+
+async function boot() {
+  const root = ReactDOM.createRoot(document.getElementById('root'));
+  try {
+    notesKey = await loadKey();
+  } catch (e) {
+    notesKey = null;
+  }
+  // Server session is valid (nginx served this file) but this tab has no key:
+  // the passphrase must be entered again to derive it.
+  if (!notesKey) { redirectToCredential(); return; }
+
+  const blob = localStorage.getItem(ENC_STORE_KEY);
+  let notes;
+  if (blob) {
+    try {
+      notes = await decryptNotes(blob);
+    } catch (e) {
+      root.render(<Locked message="The passphrase does not match the one these notes were encrypted with, or the data is corrupt." />);
+      return;
+    }
+  } else {
+    // One-time migration of plaintext notes. Remove the plaintext only after
+    // the ciphertext is written and round-trips.
+    // Editing stays blocked until migration succeeds, so plaintext is never
+    // left behind next to ciphertext.
+    notes = loadLegacyNotes();
+    if (localStorage.getItem(STORE_KEY) !== null) {
+      try {
+        await persistNotes(notes);
+        const check = await decryptNotes(localStorage.getItem(ENC_STORE_KEY));
+        if (check.length !== notes.length) throw new Error('round-trip mismatch');
+        localStorage.removeItem(STORE_KEY);
+      } catch (e) {
+        console.error('notes: migration failed; plaintext kept', e);
+        try { localStorage.removeItem(ENC_STORE_KEY); } catch (_e) {}
+        root.render(<Locked title="could not be encrypted" message="Existing plaintext notes could not be encrypted (storage full or unavailable). Editing is disabled; reload to retry." />);
+        return;
+      }
+    }
+  }
+  root.render(<App initialNotes={notes} />);
+}
+
+boot();

@@ -1,0 +1,35 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Backend unit tests
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          python -m unittest -v
+      - name: Build and start stack
+        run: |
+          {
+            echo "NOTES_CREDENTIAL=ci@example.com:ci-pass:word"
+            echo "NOTES_SESSION_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          } > .env
+          docker compose up -d --build --wait || { docker compose logs; exit 1; }
+          docker compose exec -T notes-nginx nginx -t
+      - name: Gate test
+        env:
+          CRED_ID: ci@example.com
+          CRED_PW: ci-pass:word
+        run: tests/gate_test.sh http://127.0.0.1:8088
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs

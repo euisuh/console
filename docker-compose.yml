@@ -7,15 +7,16 @@ services:
     ports:
       - "127.0.0.1:8088:80"
     depends_on:
-      - keyring-backend
+      - notes-backend
 
-  keyring-backend:
+  notes-backend:
     build: ./backend
     image: notes-auth:latest
-    container_name: keyring-backend
+    container_name: notes-backend
     restart: unless-stopped
     env_file:
       - path: .env
         required: false
-    environment:
-      KEYRING_CREDENTIAL: ${KEYRING_CREDENTIAL:-you@email.com:changeme}
+    # Reads NOTES_CREDENTIAL, NOTES_SESSION_SECRET, NOTES_COOKIE_SECURE from .env.
+    # No defaults: without a credential and secret the backend refuses every
+    # login and nginx refuses every notes request.
