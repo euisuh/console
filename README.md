@@ -172,3 +172,7 @@ docker-compose.yml
 ## License
 
 MIT
+
+## License
+
+MIT, see [LICENSE](LICENSE).
